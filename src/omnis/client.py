@@ -1,7 +1,8 @@
 import asyncio
 import re
+import unicodedata
 import httpx
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field, ValidationError
 
 
@@ -167,6 +168,21 @@ class SearchResult(BaseModel):
     title: str
     author: Optional[str] = None
     versions: List[BookVersion] = []
+    # Field searches (author/series): whether any edition of the work really has the searched
+    # author/series. False = Primo hit it only loosely (e.g. "Child, Noah" + "Lee, David" for
+    # "Child, Lee") or the catalogue record is wrong. Always True for the default `any` search.
+    matches_query: bool = True
+
+
+def split_unmatched(results: List[SearchResult]) -> Tuple[List[SearchResult], List[SearchResult]]:
+    """Split field-search results into (shown, hidden-as-noise).
+
+    Nothing is hidden when no work matches: a phrase in another inflection than the catalogue's
+    must not leave the user with an empty list.
+    """
+    if not any(r.matches_query for r in results):
+        return list(results), []
+    return [r for r in results if r.matches_query], [r for r in results if not r.matches_query]
 
 
 class HoldableItem(BaseModel):
@@ -229,6 +245,77 @@ def _raise_for_primo_failure(data: Any) -> None:
     reply_code = data.get("reply-code")
     if data.get("status") == "failed" or (reply_code is not None and reply_code != "0000"):
         raise ValueError(f"Primo rejected the request: {data.get('reply-text') or data}")
+
+
+# Upper bound of simultaneous catalog requests made by one search (be gentle with the library server).
+_MAX_CONCURRENT_REQUESTS = 3
+
+# Primo throttles bursts (~20 requests in a few seconds) with an *empty-bodied* HTTP 400 (or 429/5xx);
+# such responses are retried with a growing pause instead of failing the whole search.
+_RETRY_PAUSES = (1.0, 2.0, 4.0)
+
+
+def _is_throttled(response: httpx.Response) -> bool:
+    return response.status_code in (429, 502, 503, 504) or (response.status_code == 400 and not response.content)
+
+
+# Primo query fields usable in `q=<field>,contains,<text>`; keys are the public names used by search_books().
+SEARCH_FIELDS = {"any": "any", "author": "creator", "series": "series"}
+
+
+def _fold_tokens(text: str) -> List[str]:
+    """Lower-cased, accent-stripped words of `text`, in order (Primo's `contains` ignores case/diacritics)."""
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    # letters without an NFKD decomposition - deliberately more lenient than Primo so the filter never drops hits
+    folded = folded.translate(str.maketrans("łøđ", "lod"))
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    return re.findall(r"\w+", folded)
+
+
+def _fold_words(text: str) -> Set[str]:
+    return set(_fold_tokens(text))
+
+
+def _words_adjacent(wanted: Set[str], text: str) -> bool:
+    """Whether all of `wanted` stand right next to each other in `text`, in any order ("Lee Child" for "Child, Lee")."""
+    tokens = _fold_tokens(text)
+    k = len(wanted)
+    return k > 0 and any(set(tokens[i : i + k]) == wanted for i in range(len(tokens) - k + 1))
+
+
+def doc_matches_field(doc: Dict[str, Any], field: str, query: str) -> bool:
+    """Whether a catalog record really carries `query` in the given search field.
+
+    Primo groups different books with the same title into one FRBR group (e.g. every Disney
+    "Nowa kolekcja bajek" volume) and returns ALL members of that group when the group is expanded,
+    ignoring the original `q`. For field searches (series/author) that surfaces editions of other
+    series/authors, so versions are re-checked client-side: every word of `query` must occur in a
+    single value of the record's field (all of its series, not just the first). Fields other than series/author always match.
+    """
+    pnx = doc.get("pnx", {})
+    if field == "series":
+        # `addata.seriestitle` holds only the first series; `display.series` lists all of them
+        # (e.g. "Pierwsza Znajdywanka" + "Tomek i Przyjaciele"), each as "<name>$$Q<name>".
+        values = list(pnx.get("addata", {}).get("seriestitle") or [])
+        values += [v.split("$$Q")[0] for v in pnx.get("display", {}).get("series") or []]
+    elif field == "author":
+        # Primo's `creator` index also covers contributors (editors of anthologies, film adaptations, ...).
+        display = pnx.get("display", {})
+        values = [v.split("$$Q")[0] for v in (display.get("creator") or []) + (display.get("contributor") or [])]
+        values += pnx.get("addata", {}).get("au") or []
+        values += pnx.get("addata", {}).get("addau") or []
+    else:
+        return True
+    wanted = _fold_words(query)
+    if any(wanted <= _fold_words(v) for v in values):
+        return True
+    if field == "author":
+        # Catalogue errors (e.g. "Poszukiwany", credited to Lauren Child) still name the real author in the
+        # statement of responsibility of the title ("... / Lee Child ; ..."). Require the name words to be
+        # adjacent there, otherwise "Child, Noah" + "Lee, David" style noise would match again.
+        statements = [t.split(" / ", 1)[1] for t in pnx.get("display", {}).get("title") or [] if " / " in t]
+        return any(_words_adjacent(wanted, st) for st in statements)
+    return False
 
 
 class OmnisClient:
@@ -506,7 +593,14 @@ class OmnisClient:
         return result
 
     def _build_search_params(
-        self, q: str, qInclude: str = "", sort: str = "rank", limit: int = 10, came_from: Optional[str] = None
+        self,
+        q: str,
+        qInclude: str = "",
+        sort: str = "rank",
+        limit: int = 10,
+        came_from: Optional[str] = None,
+        field: str = "any",
+        offset: int = 0,
     ) -> Dict[str, str]:
         params = {
             "acTriggered": "false",
@@ -520,16 +614,16 @@ class OmnisClient:
             "limit": str(limit),
             "newspapersActive": "false",
             "newspapersSearch": "false",
-            "offset": "0",
+            "offset": str(offset),
             "otbRanking": "false",
             "pcAvailability": "true",
-            "q": f"any,contains,{q}",
+            "q": f"{SEARCH_FIELDS[field]},contains,{q}",
             "qExclude": "",
             "qInclude": qInclude,
             "rapido": "false",
             "refEntryActive": "false",
             "rtaLinks": "true",
-            "scope": "MyInstitution2",
+            "scope": "MyInstitution",
             "searchInFulltextUserSelection": "true",
             "skipDelivery": "Y",
             "sort": sort,
@@ -542,7 +636,11 @@ class OmnisClient:
 
     async def _pnxs_search(self, params: Dict[str, str]) -> Dict[str, Any]:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-        response = await self.client.get(f"{self.base_url}/primaws/rest/pub/pnxs", params=params, headers=headers)
+        for pause in (*_RETRY_PAUSES, None):
+            response = await self.client.get(f"{self.base_url}/primaws/rest/pub/pnxs", params=params, headers=headers)
+            if pause is None or not _is_throttled(response):
+                break
+            await asyncio.sleep(pause)
         response.raise_for_status()
         return response.json()
 
@@ -552,9 +650,13 @@ class OmnisClient:
         headers = {"Content-Type": "application/json;charset=UTF-8"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        response = await self.client.post(
-            f"{self.base_url}/primaws/rest/pub/delivery", params=params, headers=headers, json=alma_ids
-        )
+        for pause in (*_RETRY_PAUSES, None):
+            response = await self.client.post(
+                f"{self.base_url}/primaws/rest/pub/delivery", params=params, headers=headers, json=alma_ids
+            )
+            if pause is None or not _is_throttled(response):
+                break
+            await asyncio.sleep(pause)
         response.raise_for_status()
         return response.json()
 
@@ -659,9 +761,21 @@ class OmnisClient:
         return None, False
 
     async def search_books(
-        self, query: str, limit: int = 10, branch_filter: Optional[str] = None, fetch_due_dates: bool = True
+        self,
+        query: str,
+        limit: Optional[int] = 10,
+        branch_filter: Optional[str] = None,
+        fetch_due_dates: bool = True,
+        field: str = "any",
     ) -> List[SearchResult]:
-        """Search the catalog by title/keyword.
+        """Search the catalog by title/keyword, or by `field` ("author" or "series").
+
+        With field "author"/"series" the editions of each work are limited to those whose own
+        record matches the query (see `doc_matches_field`), so a work grouped by title does not
+        drag in editions of other series/authors.
+
+        `limit` is the number of works (not editions); `None` pages through every hit (Primo returns
+        at most 50 works per page). At most `_MAX_CONCURRENT_REQUESTS` requests run at once.
 
         A single title (frbrgroupid) can have multiple editions/versions; all are fetched and
         kept distinguished under one SearchResult. Availability is resolved per branch, and for
@@ -670,13 +784,28 @@ class OmnisClient:
         """
         if not self.token:
             raise ValueError("Not logged in")
+        if field not in SEARCH_FIELDS:
+            raise ValueError(f"Unknown search field {field!r}; use one of {sorted(SEARCH_FIELDS)}")
 
-        top_params = self._build_search_params(query, limit=limit)
-        top_data = await self._pnxs_search(top_params)
-        top_docs = top_data.get("docs", [])
+        top_docs: List[Dict[str, Any]] = []
+        # Params of the result page each work came from: for works without a FRBR group the delivery
+        # call must repeat that very page's query (it only reports on ids within it).
+        top_params_per_doc: List[Dict[str, str]] = []
+        while limit is None or len(top_docs) < limit:
+            page_size = 50 if limit is None else min(50, limit - len(top_docs))
+            page_params = self._build_search_params(query, limit=page_size, field=field, offset=len(top_docs))
+            page_data = await self._pnxs_search(page_params)
+            page = page_data.get("docs", [])
+            top_docs.extend(page)
+            top_params_per_doc.extend([page_params] * len(page))
+            total = page_data.get("info", {}).get("total")
+            if len(page) < page_size or (total is not None and len(top_docs) >= total):
+                break
+        semaphore = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
 
         async def resolve_versions_with_delivery(
             doc: Dict[str, Any],
+            top_params: Dict[str, str],
         ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
             # The delivery endpoint re-runs its own search internally using the given query
             # params (q/qInclude/sort) and only reports on ids that fall within that same
@@ -693,9 +822,13 @@ class OmnisClient:
                     sort="date_d",
                     limit=50,
                     came_from="addFacet",
+                    field=field,
                 )
                 group_data = await self._pnxs_search(group_params)
                 version_docs = group_data.get("docs", []) or [doc]
+                if field != "any":
+                    # Primo ignores `q` once the group is expanded; drop editions of other series/authors.
+                    version_docs = [d for d in version_docs if doc_matches_field(d, field, query)] or [doc]
                 delivery_query_params = group_params
             else:
                 version_docs = [doc]
@@ -712,7 +845,15 @@ class OmnisClient:
 
             return version_docs, delivery_by_id
 
-        resolved = await asyncio.gather(*(resolve_versions_with_delivery(doc) for doc in top_docs))
+        async def bounded_resolve(
+            doc: Dict[str, Any], top_params: Dict[str, str]
+        ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+            async with semaphore:
+                return await resolve_versions_with_delivery(doc, top_params)
+
+        resolved = await asyncio.gather(
+            *(bounded_resolve(doc, params) for doc, params in zip(top_docs, top_params_per_doc))
+        )
         versions_per_work = [r[0] for r in resolved]
         delivery_maps_per_work = [r[1] for r in resolved]
 
@@ -780,18 +921,35 @@ class OmnisClient:
             if branch_filter_lower and not book_versions:
                 continue
 
-            results.append(SearchResult(frbrgroupid=frbrgroupid, title=title, author=author, versions=book_versions))
+            # `versions` already holds only matching editions (or the originally hit one as a fallback),
+            # so the work matches iff that edition really carries the searched author/series.
+            matches_query = field == "any" or any(doc_matches_field(v, field, query) for v in versions)
+            results.append(
+                SearchResult(
+                    frbrgroupid=frbrgroupid,
+                    title=title,
+                    author=author,
+                    versions=book_versions,
+                    matches_query=matches_query,
+                )
+            )
 
         if enrich_targets:
             unique_mmsids = list(dict.fromkeys(m for _, m, _ in enrich_targets))
-            service_ids = await asyncio.gather(*(self._get_physical_service_id(m) for m in unique_mmsids))
+
+            async def bounded_service_id(mmsid: str) -> Optional[str]:
+                async with semaphore:
+                    return await self._get_physical_service_id(mmsid)
+
+            service_ids = await asyncio.gather(*(bounded_service_id(m) for m in unique_mmsids))
             service_id_map = dict(zip(unique_mmsids, service_ids))
 
             async def enrich(branch: BranchAvailability, bare_mmsid: str, holding: Dict[str, Any]) -> None:
                 service_id = service_id_map.get(bare_mmsid)
                 if not service_id:
                     return
-                result = await self._get_due_date_for_holding(bare_mmsid, holding, service_id)
+                async with semaphore:
+                    result = await self._get_due_date_for_holding(bare_mmsid, holding, service_id)
                 if result:
                     due_date, overdue = result
                     branch.due_date = due_date

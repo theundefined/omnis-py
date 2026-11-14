@@ -3,7 +3,15 @@ import json
 import httpx
 import pytest
 import respx
-from omnis.client import HoldableItem, HoldRequestOptions, OmnisClient, PickupLocation
+from omnis.client import (
+    HoldableItem,
+    HoldRequestOptions,
+    OmnisClient,
+    PickupLocation,
+    SearchResult,
+    doc_matches_field,
+    split_unmatched,
+)
 
 
 def test_client_default_timeout_is_30():
@@ -318,6 +326,204 @@ async def test_search_books_captures_series_and_subject_metadata():
     assert version.genres == ["Fantastyka", "Powieść"]
     assert version.subjects == ["Mordimer Madderdin (postać fikcyjna)", "Inkwizycja"]
     assert version.language == "pol"
+
+
+@pytest.mark.asyncio
+async def test_search_books_series_field_drops_editions_of_other_series():
+    """Primo's FRBR group ("Nowa kolekcja bajek") mixes series and ignores `q` when expanded."""
+    client = OmnisClient()
+    client.token = "fake.token.fake"
+    client.view = "48OMNIS_BRP:BRACZ"
+    client.institution = "48OMNIS_BRP"
+
+    def book(rid, series):
+        return _doc(
+            rid,
+            rid,
+            "Nowa kolekcja bajek / Disney.",
+            "Nowa kolekcja bajek",
+            "Disney",
+            None,
+            "2021",
+            "Egmont",
+            None,
+            "G1",
+            seriestitle=series,
+        )
+
+    top_doc = book("almaE1", "Elena z Avaloru")
+    group = [book("almaT1", "Tomek i Przyjaciele"), top_doc, book("almaS1", "Smerfy"), book("almaN1", None)]
+
+    with respx.mock:
+        pnxs = respx.get("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/pnxs")
+        pnxs.side_effect = [
+            httpx.Response(200, json={"docs": [top_doc]}),
+            httpx.Response(200, json={"docs": group}),
+        ]
+        delivery = respx.post("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/delivery").respond(
+            200, json=[]
+        )
+
+        results = await client.search_books("Elena", fetch_due_dates=False, field="series")
+
+        assert pnxs.calls[0].request.url.params["q"] == "series,contains,Elena"
+        assert pnxs.calls[1].request.url.params["q"] == "series,contains,Elena"
+
+    assert [v.series for v in results[0].versions] == ["Elena z Avaloru"]
+    # delivery is only asked about the editions that are kept
+    assert json.loads(delivery.calls[0].request.content) == ["almaE1"]
+
+
+@pytest.mark.asyncio
+async def test_search_books_default_field_keeps_all_editions_of_group():
+    client = OmnisClient()
+    client.token = "fake.token.fake"
+    client.view = "48OMNIS_BRP:BRACZ"
+    client.institution = "48OMNIS_BRP"
+
+    a = _doc("almaA", "A", "T", "T", "X", None, "2020", "P", None, "G1", seriestitle="Seria 1")
+    b = _doc("almaB", "B", "T", "T", "X", None, "2021", "P", None, "G1", seriestitle="Seria 2")
+
+    with respx.mock:
+        pnxs = respx.get("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/pnxs")
+        pnxs.side_effect = [httpx.Response(200, json={"docs": [a]}), httpx.Response(200, json={"docs": [a, b]})]
+        respx.post("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/delivery").respond(200, json=[])
+        results = await client.search_books("T", fetch_due_dates=False)
+
+    assert len(results[0].versions) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_books_limit_none_pages_through_all_works():
+    client = OmnisClient()
+    client.token = "fake.token.fake"
+    client.view = "48OMNIS_BRP:BRACZ"
+    client.institution = "48OMNIS_BRP"
+
+    def work(i):
+        return _doc(f"alma{i}", str(i), f"T{i}", f"T{i}", "A", None, "2020", "P", None, None, seriestitle="Seria")
+
+    first = [work(i) for i in range(50)]
+    second = [work(50)]
+
+    with respx.mock:
+        pnxs = respx.get("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/pnxs")
+        pnxs.side_effect = [
+            httpx.Response(200, json={"info": {"total": 51}, "docs": first}),
+            httpx.Response(200, json={"info": {"total": 51}, "docs": second}),
+        ]
+        respx.post("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/delivery").respond(200, json=[])
+        results = await client.search_books("Seria", limit=None, fetch_due_dates=False, field="series")
+
+    assert len(results) == 51
+    assert [c.request.url.params["offset"] for c in pnxs.calls] == ["0", "50"]
+    assert pnxs.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_search_books_flags_works_that_only_loosely_match_the_field():
+    """A hit whose editions never carry the searched author/series is kept but flagged (noise)."""
+    client = OmnisClient()
+    client.token = "fake.token.fake"
+    client.view = "48OMNIS_BRP:BRACZ"
+    client.institution = "48OMNIS_BRP"
+
+    good = _doc("almaG", "G", "Dobra", "Dobra", "Child, Lee", None, "2020", "P", None, None)
+    noise = _doc("almaN", "N", "Szum", "Szum", "Simon, Francesca", None, "2020", "P", None, None)
+    noise["pnx"]["display"]["contributor"] = ["Child, Noah$$QChild, Noah", "Lee, David$$QLee, David"]
+
+    with respx.mock:
+        respx.get("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/pnxs").respond(
+            200, json={"docs": [good, noise]}
+        )
+        respx.post("https://omnis-br.primo.exlibrisgroup.com/primaws/rest/pub/delivery").respond(200, json=[])
+        results = await client.search_books("Child, Lee", limit=None, fetch_due_dates=False, field="author")
+        default = await client.search_books("Child, Lee", fetch_due_dates=False)
+
+    assert [(r.title, r.matches_query) for r in results] == [("Dobra", True), ("Szum", False)]
+    assert all(r.matches_query for r in default)  # plain search never flags
+
+
+def test_split_unmatched_hides_noise_but_never_everything():
+    ok, bad = SearchResult(title="ok"), SearchResult(title="bad", matches_query=False)
+    assert split_unmatched([ok, bad]) == ([ok], [bad])
+    assert split_unmatched([bad]) == ([bad], [])  # nothing matches: show all rather than an empty list
+    assert split_unmatched([]) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_search_books_rejects_unknown_field():
+    client = OmnisClient()
+    client.token = "fake.token.fake"
+    with pytest.raises(ValueError):
+        await client.search_books("x", field="title")
+
+
+def test_doc_matches_field_series_and_author():
+    doc = _doc(
+        "a",
+        "a",
+        "T",
+        "T",
+        "Jadowska, Aneta",
+        None,
+        "2020",
+        "P",
+        None,
+        None,
+        seriestitle="Garstka z Ustki / Aneta Jadowska ; [t. 1]",
+    )
+    doc["pnx"]["display"]["creator"] = ["Jadowska, Aneta (1981- ) Autor$$QJadowska, Aneta (1981- )"]
+    assert doc_matches_field(doc, "series", "garstka z ustki")
+    assert doc_matches_field(doc, "series", "Garstka Ustki")
+    assert not doc_matches_field(doc, "series", "Tomek")
+    # a record whose FIRST series is another one still belongs to every series listed in display.series
+    multi = _doc("m", "m", "T", "T", "X", None, "2020", "P", None, None, seriestitle="Pierwsza Znajdywanka")
+    multi["pnx"]["display"]["series"] = [
+        "Tomek i Przyjaciele - Firma Księgarska Olesiejuk$$QTomek i Przyjaciele - Firma Księgarska Olesiejuk",
+        "Tomek i Przyjaciele$$QTomek i Przyjaciele",
+    ]
+    assert doc_matches_field(multi, "series", "Tomek i Przyjaciele")
+    assert doc_matches_field(multi, "series", "Pierwsza Znajdywanka")
+    assert doc_matches_field(
+        _doc("b", "b", "T", "T", "X", None, "2020", "P", None, None, seriestitle="Żółć"), "series", "zolc"
+    )
+    assert doc_matches_field(doc, "author", "Jadowska, Aneta")
+    assert not doc_matches_field(doc, "author", "Ferrante")
+    # catalogue error: credited to someone else, but the title's statement of responsibility names the author
+    wrong = _doc(
+        "w",
+        "w",
+        "Poszukiwany / Lee Child ; z angielskiego przełożył Łukasz Praski.",
+        "Poszukiwany",
+        "Child, Lauren",
+        None,
+        "2012",
+        "P",
+        None,
+        None,
+    )
+    assert doc_matches_field(wrong, "author", "Child, Lee")
+    # ... but not when the words merely occur somewhere in the statement, apart from each other
+    noise = _doc(
+        "x",
+        "x",
+        "Atak piratów / Marcus Emerson ; ilustracje David Lee ; Noah Child.",
+        "Atak",
+        "Emerson, Marcus",
+        None,
+        "2020",
+        "P",
+        None,
+        None,
+    )
+    assert not doc_matches_field(noise, "author", "Child, Lee")
+    # co-author / editor / film credit: only listed as contributor (addau), still an author hit in Primo
+    anth = _doc("n", "n", "Antologia", "Antologia", "Penzler, Otto", None, "2014", "P", None, None)
+    anth["pnx"]["display"]["contributor"] = ["Child, Lee (1954- ) Redakcja$$QChild, Lee (1954- )"]
+    anth["pnx"]["addata"]["addau"] = ["Child, Lee"]
+    assert doc_matches_field(anth, "author", "Child, Lee")
+    assert doc_matches_field(doc, "any", "cokolwiek")
 
 
 @pytest.mark.asyncio

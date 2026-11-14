@@ -22,6 +22,7 @@ from omnis.client import (
     Loan,
     BookDetails,
     SearchResult,
+    split_unmatched,
     Fine,
     RequestItem,
     HoldableItem,
@@ -413,13 +414,28 @@ async def run_search(
     branch_filter: Optional[str] = None,
     show_address: bool = False,
     verbose: bool = False,
+    field: str = "any",
+    include_unmatched: bool = False,
 ):
     client = OmnisClient(account["base_url"], timeout=account.get("timeout", 30.0))
     try:
         await client.login(account["username"], account["password"], account["institution"], account["view"])
         with console.status(f"[bold green]Searching for '{query}'...[/bold green]", spinner="dots"):
-            results = await client.search_books(query, branch_filter=branch_filter)
+            # Searching by series/author must list the whole series, not just the first page of works.
+            results = await client.search_books(
+                query, limit=10 if field == "any" else None, branch_filter=branch_filter, field=field
+            )
+        hidden: List[SearchResult] = []
+        if not include_unmatched:
+            results, hidden = split_unmatched(results)
         display_search_results(results, query, branch_filter, show_address, verbose)
+        if hidden:
+            console.print(
+                f"[dim]Hidden {len(hidden)} result(s) that do not match the searched author/series "
+                f"(e.g. a different person with a similar name); use --include-unmatched to show them.[/dim]"
+            )
+            for r in hidden:
+                console.print(f"[dim]  - {r.title}[/dim]")
     except Exception as e:
         console.print(f"[bold red]Search error:[/bold red] {e}")
     finally:
@@ -1024,6 +1040,24 @@ def display_results_csv(results: List[Dict[str, Any]]):
 )
 @click.option("--history", is_flag=True, help="Show loan history instead of active loans")
 @click.option("--search", metavar="QUERY", help="Search the catalog by title/keyword")
+@click.option(
+    "--series",
+    "series_query",
+    metavar="NAME",
+    help="Search the catalog by series name (only editions that belong to that series are listed)",
+)
+@click.option(
+    "--include-unmatched",
+    is_flag=True,
+    help="With --series/--author: also list works Primo hit but that do not match the searched series/author "
+    "(hidden by default, e.g. a different person with a similar name)",
+)
+@click.option(
+    "--author",
+    "author_query",
+    metavar="NAME",
+    help="Search the catalog by author (only editions by that author are listed)",
+)
 @click.option("--branch", metavar="NAME", help="Filter --search/--branches results to names containing this text")
 @click.option(
     "--address",
@@ -1093,6 +1127,9 @@ def cli(
     verbose: bool,
     history: bool,
     search: Optional[str],
+    series_query: Optional[str],
+    author_query: Optional[str],
+    include_unmatched: bool,
     branch: Optional[str],
     address: bool,
     branches: bool,
@@ -1119,6 +1156,9 @@ def cli(
             verbose=verbose,
             history=history,
             search=search,
+            series_query=series_query,
+            author_query=author_query,
+            include_unmatched=include_unmatched,
             branch=branch,
             address=address,
             branches=branches,
@@ -1147,6 +1187,9 @@ async def async_main(
     verbose: bool,
     history: bool,
     search: Optional[str],
+    series_query: Optional[str],
+    author_query: Optional[str],
+    include_unmatched: bool,
     branch: Optional[str],
     address: bool,
     branches: bool,
@@ -1275,7 +1318,13 @@ async def async_main(
         await run_place_hold(account, place_hold, branch, pickup, assume_yes)
         return
 
-    if search:
+    search_modes = [(search, "any"), (series_query, "series"), (author_query, "author")]
+    if sum(1 for q, _ in search_modes if q) > 1:
+        rprint("[red]Use only one of --search, --series, --author.[/red]")
+        return
+    search_query, search_field = next(((q, f) for q, f in search_modes if q), (None, "any"))
+
+    if search_query:
         if not accounts:
             rprint("[red]No accounts configured. Add one first with --add.[/red]")
             return
@@ -1285,7 +1334,7 @@ async def async_main(
                 "enable one, or --demo for the demo account.[/yellow]"
             )
             return
-        await run_search(active_accounts[0], search, branch, address, verbose)
+        await run_search(active_accounts[0], search_query, branch, address, verbose, search_field, include_unmatched)
         return
 
     if add or not accounts:
