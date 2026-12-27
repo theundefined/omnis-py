@@ -581,7 +581,8 @@ class OmnisClient:
         response = await self.client.post(renew_url, params=params, headers=headers, json=data)
         response.raise_for_status()
         result = response.json()
-        _raise_for_primo_failure(result)
+        # The reply-code of a successful renewal has not been verified.
+        _raise_for_primo_failure(result, check_code=False)
         return result
 
     async def cancel_hold(self, request_id: str) -> Dict[str, Any]:

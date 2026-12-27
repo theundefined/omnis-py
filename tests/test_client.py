@@ -1092,6 +1092,10 @@ async def test_renew_loan_rejected_with_http_200_raises():
             await client.renew_loan("loan-1")
         assert not isinstance(exc_info.value, SessionExpiredError)
 
+        # A successful status wins over an unknown code: the due date tells the rest.
+        route.respond(200, json={"status": "ok", "reply-code": "0001"})
+        assert (await client.renew_loan("loan-1"))["status"] == "ok"
+
         route.respond(200, json={"success": True})
         assert await client.renew_loan("loan-1") == {"success": True}
 

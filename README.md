@@ -69,7 +69,7 @@ Wszystkie poniższe wyjątki dziedziczą po `ValueError`; błędy sieci i HTTP t
 
 - `InvalidCredentialsError` - odrzucony login lub hasło.
 - `SessionExpiredError` - token nie wskazuje czytelnika, zaloguj się ponownie. Wygasła sesja może też dać HTTP 401 (`httpx.HTTPStatusError`).
-- `RequestRejectedError` - Primo odrzuciło żądanie w odpowiedzi HTTP 200 (kod w `reply_code`). Odmowa prolongaty jednej pozycji może wyglądać jak zwykła odpowiedź: po `renew_loan()` sprawdź `due_date` w nowym `get_loans()`.
+- `RequestRejectedError` - Primo odrzuciło żądanie w odpowiedzi HTTP 200 (kod w `reply_code`). Odmowa prolongaty jednej pozycji może wyglądać jak zwykła odpowiedź: po `renew_loan()`, także zakończonym wyjątkiem (np. timeout), sprawdź `due_date` w nowym `get_loans()`.
 
 Przykład wyszukiwania krok po kroku (cały cykl książek, z priorytetem konkretnych filii): [docs/examples/plomien-i-krzyz.md](docs/examples/plomien-i-krzyz.md).
 
@@ -137,7 +137,7 @@ All of these are subclasses of `ValueError`; network and HTTP errors are still `
 
 - `InvalidCredentialsError` - the login or password was rejected.
 - `SessionExpiredError` - the token does not identify a patron, log in again. An expired session may also result in HTTP 401 (`httpx.HTTPStatusError`).
-- `RequestRejectedError` - Primo refused the request in an HTTP 200 response (code in `reply_code`). A refusal to renew a single loan may look like a normal response: after `renew_loan()` check `due_date` in a fresh `get_loans()`.
+- `RequestRejectedError` - Primo refused the request in an HTTP 200 response (code in `reply_code`). A refusal to renew a single loan may look like a normal response: after `renew_loan()`, even if it raised (e.g. a timeout), check `due_date` in a fresh `get_loans()`.
 
 ---
 

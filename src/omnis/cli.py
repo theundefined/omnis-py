@@ -2,7 +2,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Set, Tuple
 import json
 import csv
 
@@ -20,6 +20,7 @@ import httpx
 
 from omnis.client import (
     OmnisClient,
+    OmnisError,
     UserInfo,
     Loan,
     BookDetails,
@@ -104,7 +105,10 @@ def load_config() -> List[Dict[str, Any]]:
     try:
         with open(CONFIG_FILE, "r") as f:
             data = yaml.safe_load(f)
-            return data.get("accounts", []) if data else []
+        accounts = (data.get("accounts") or []) if data else []
+        if not isinstance(accounts, list) or not all(isinstance(acc, dict) for acc in accounts):
+            raise TypeError("accounts is not a list of mappings")
+        return accounts
     except yaml.MarkedYAMLError as e:
         # The message quotes parts of the broken line, which may contain a password.
         line = f", line {e.problem_mark.line + 1}" if e.problem_mark else ""
@@ -262,6 +266,11 @@ def display_accounts_table(accounts: List[Dict[str, Any]]) -> None:
     console.print(table)
 
 
+def _error_text(e: BaseException) -> str:
+    """Error message safe to print as Rich markup; some httpx errors (timeouts) have no text."""
+    return escape(str(e) or type(e).__name__)
+
+
 def _report_errors(results: List[Dict[str, Any]]) -> int:
     """Print the errors of accounts that could not be fetched to stderr and return the exit code."""
     failed = [res for res in results if res.get("error")]
@@ -296,35 +305,41 @@ async def renew_account_loans(account: Dict[str, Any], out: Console) -> bool:
             out.print(f"[dim]No renewable loans for {username}[/dim]")
             return True
 
-        ok = True
-        requested = []
+        # An error does not prove a refusal: e.g. after a timeout the loan may have been renewed.
+        errors: Dict[str, str] = {}
         for loan in renewable:
             try:
                 await client.renew_loan(loan.id)
-                requested.append(loan)
             except Exception as e:
-                ok = False
-                out.print(f"[red]Could not renew '{escape(loan.title)}' for {username}: {escape(str(e))}[/red]")
+                errors[loan.id] = _error_text(e)
 
         try:
-            current = await client.get_loans() if requested else []
+            current = await client.get_loans()
         except Exception as e:
             out.print(
                 f"[yellow]Renewal requested for {username}, but the new due dates could not be checked: "
-                f"{escape(str(e) or type(e).__name__)}[/yellow]"
+                f"{_error_text(e)}[/yellow]"
             )
+            for loan in renewable:
+                if loan.id in errors:
+                    out.print(f"[red]Error while renewing '{escape(loan.title)}': {errors[loan.id]}[/red]")
             return False
-        for loan in requested:
+
+        ok = True
+        for loan in renewable:
             title = escape(loan.title)
             if _was_renewed(loan, current):
                 due = next(c.due_date for c in current if c.id == loan.id)
                 out.print(f"[green]Renewed '{title}' for {username}, new due date:[/green] {format_due_date(due)}")
+                continue
+            ok = False
+            if loan.id in errors:
+                out.print(f"[red]Could not renew '{title}' for {username}: {errors[loan.id]}[/red]")
             else:
-                ok = False
                 out.print(f"[yellow]Not renewed '{title}' for {username}: the due date has not changed[/yellow]")
         return ok
     except Exception as e:
-        out.print(f"[red]Renewal failed for {username}: {escape(str(e) or type(e).__name__)}[/red]")
+        out.print(f"[red]Renewal failed for {username}: {_error_text(e)}[/red]")
         return False
     finally:
         await client.close()
@@ -525,7 +540,7 @@ async def run_search(
                 console.print(f"[dim]  - {r.title}[/dim]")
         return 0
     except Exception as e:
-        console.print(f"[bold red]Search error:[/bold red] {e}")
+        err_console.print(f"[bold red]Search error:[/bold red] {_error_text(e)}")
         return EXIT_FAILURE
     finally:
         await client.close()
@@ -766,7 +781,7 @@ async def run_cancel_hold(accounts: List[Dict[str, Any]], request_id: str) -> in
             await client.login(account["username"], account["password"], account["institution"], account["view"])
             items = await client.get_requests()
         except Exception as e:
-            console.print(f"[red]Could not check {account['username']}: {e}[/red]")
+            err_console.print(f"[red]Could not check {account['username']}: {_error_text(e)}[/red]")
             await client.close()
             continue
 
@@ -782,12 +797,12 @@ async def run_cancel_hold(accounts: List[Dict[str, Any]], request_id: str) -> in
             console.print("[green]Hold cancelled.[/green]")
             return 0
         except Exception as e:
-            console.print(f"[red]Cancellation failed: {e}[/red]")
+            err_console.print(f"[red]Cancellation failed: {_error_text(e)}[/red]")
             return EXIT_FAILURE
         finally:
             await client.close()
 
-    console.print(f"[red]No active hold with request ID '{request_id}' found on any configured account.[/red]")
+    err_console.print(f"[red]No active hold with request ID '{request_id}' found on any configured account.[/red]")
     return EXIT_FAILURE
 
 
@@ -828,6 +843,53 @@ def _pick_pickup(pickups: List[PickupLocation], pickup_filter: Optional[str]) ->
     return matches[0] if len(matches) == 1 else None
 
 
+def _hold_outcome_unknown(e: Exception) -> bool:
+    """Whether Primo may have placed the hold although `place_hold()` raised `e`."""
+    if isinstance(e, (OmnisError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+        return False  # refused, or never sent
+    if isinstance(e, httpx.HTTPStatusError):
+        return e.response.status_code >= 500
+    return True
+
+
+async def _confirm_hold(client: OmnisClient, item: HoldableItem, ids_before: Set[str], response: Any) -> None:
+    """Show the request ID of a hold that Primo has just accepted. Never raises on failed requests."""
+    # Primo's success body is just {"status": "ok", ...} with no request ID, and the new
+    # hold shows up in myaccount/requests only after a few seconds (observed live:
+    # an immediate re-fetch still listed the old holds). Poll briefly to confirm it.
+    new_hold = None
+    error: Optional[Exception] = None
+    for delay in HOLD_CONFIRM_DELAYS:
+        await asyncio.sleep(delay)
+        try:
+            holds = [r.hold for r in await client.get_requests() if r.hold]
+            error = None
+        except Exception as e:
+            error = e
+            continue
+        new_hold = next((h for h in holds if h.request_id not in ids_before), None)
+        if new_hold:
+            break
+    if new_hold:
+        console.print(f"[green]Hold placed[/green] — request ID {new_hold.request_id}, status: {new_hold.status}")
+    elif error:
+        console.print(
+            f"[yellow]Primo accepted the request, but it could not be confirmed ({_error_text(error)}). "
+            "Do not place it again; check --requests in a moment.[/yellow]"
+        )
+    else:
+        console.print(
+            "[yellow]Primo accepted the request, but the hold hasn't shown up in --requests yet. "
+            f"Do not place it again; check in a moment. Response: {escape(str(response))}[/yellow]"
+        )
+    try:
+        queue = await client.get_item_queue(item.item_id)
+    except Exception:
+        return  # only additional information
+    if queue:
+        console.print(f"Queue: {queue}")
+
+
 async def run_place_hold(
     account: Dict[str, Any],
     mmsid: str,
@@ -844,26 +906,28 @@ async def run_place_hold(
             items = await client.get_holdable_items(mmsid, branch_filter)
         if not items:
             suffix = f" at a branch matching '{branch_filter}'" if branch_filter else ""
-            console.print(f"[red]No requestable copies of MMS {mmsid}{suffix}.[/red]")
+            err_console.print(f"[red]No requestable copies of MMS {mmsid}{suffix}.[/red]")
             return EXIT_FAILURE
 
         branch_names = list(dict.fromkeys(i.main_location or "?" for i in items))
         if len(branch_names) > 1:
-            console.print("[yellow]This record can be requested at several branches — pick one with --branch:[/yellow]")
+            err_console.print(
+                "[yellow]This record can be requested at several branches — pick one with --branch:[/yellow]"
+            )
             for name in branch_names:
-                console.print(f"  • {name}")
+                err_console.print(f"  • {name}")
             return EXIT_FAILURE
 
         item = _pick_holdable_item(items)
         options = await client.get_hold_options(item)
         if not options.pickup_locations:
-            console.print("[red]Primo offered no pickup location for this copy.[/red]")
+            err_console.print("[red]Primo offered no pickup location for this copy.[/red]")
             return EXIT_FAILURE
         pickup = _pick_pickup(options.pickup_locations, pickup_filter)
         if not pickup:
-            console.print("[yellow]Choose a pickup location with --pickup:[/yellow]")
+            err_console.print("[yellow]Choose a pickup location with --pickup:[/yellow]")
             for p in options.pickup_locations:
-                console.print(f"  • {p.name}")
+                err_console.print(f"  • {p.name}")
             return EXIT_FAILURE
 
         # Holds may be reported under the network-zone id, while --search shows local ids.
@@ -895,34 +959,21 @@ async def run_place_hold(
             console.print("[dim]Not placed.[/dim]")
             return 0
 
-        res = await client.place_hold(options, pickup)
-        # Primo's success body is just {"status": "ok", ...} with no request ID, and the new
-        # hold shows up in myaccount/requests only after a few seconds (observed live:
-        # an immediate re-fetch still listed the old holds). Poll briefly to confirm it.
-        ids_before = {h.request_id for h in holds_before}
-        new_holds = []
-        for delay in HOLD_CONFIRM_DELAYS:
-            await asyncio.sleep(delay)
-            new_holds = [r.hold for r in await client.get_requests() if r.hold and r.hold.request_id not in ids_before]
-            if new_holds:
-                break
-        if new_holds:
-            new_hold = new_holds[0]
-            console.print(f"[green]Hold placed[/green] — request ID {new_hold.request_id}, status: {new_hold.status}")
-        else:
-            console.print(
-                "[yellow]Primo accepted the request, but the hold hasn't shown up in --requests yet — "
-                f"check again in a moment. Response: {res}[/yellow]"
-            )
         try:
-            queue = await client.get_item_queue(item.item_id)
-            if queue:
-                console.print(f"Queue: {queue}")
-        except httpx.HTTPError:
-            pass
+            res = await client.place_hold(options, pickup)
+        except Exception as e:
+            if not _hold_outcome_unknown(e):
+                raise
+            err_console.print(
+                f"[yellow]No usable answer from Primo for {label} ({_error_text(e)}). It is not known whether "
+                "the hold was placed: check --requests before trying again.[/yellow]"
+            )
+            return EXIT_FAILURE
+        # Accepted: from here on no error may look like a failed hold, or it would be placed twice.
+        await _confirm_hold(client, item, {h.request_id for h in holds_before}, res)
         return 0
     except Exception as e:
-        console.print(f"[red]Could not place hold for {label}: {e}[/red]")
+        err_console.print(f"[red]Could not place hold for {label}: {_error_text(e)}[/red]")
         return EXIT_FAILURE
     finally:
         await client.close()
@@ -1020,7 +1071,7 @@ async def run_branches(branch_filter: Optional[str] = None) -> int:
             with console.status("[bold green]Fetching branch directory...[/bold green]", spinner="dots"):
                 branches = await fetch_branches(client)
         except Exception as e:
-            console.print(f"[bold red]Could not fetch branch directory:[/bold red] {e}")
+            err_console.print(f"[bold red]Could not fetch branch directory:[/bold red] {_error_text(e)}")
             return EXIT_FAILURE
 
     if branch_filter:
@@ -1316,7 +1367,7 @@ async def async_main(
         try:
             _set_account_enabled(accounts, enable, True)
         except IndexError:
-            rprint(f"[red]No account at index {enable}. Use --list-accounts to see valid indices.[/red]")
+            err_console.print(f"[red]No account at index {enable}. Use --list-accounts to see valid indices.[/red]")
             return EXIT_USAGE
         save_config(accounts)
         return 0
@@ -1325,7 +1376,7 @@ async def async_main(
         try:
             _set_account_enabled(accounts, disable, False)
         except IndexError:
-            rprint(f"[red]No account at index {disable}. Use --list-accounts to see valid indices.[/red]")
+            err_console.print(f"[red]No account at index {disable}. Use --list-accounts to see valid indices.[/red]")
             return EXIT_USAGE
         save_config(accounts)
         return 0
@@ -1338,7 +1389,7 @@ async def async_main(
                 raise ValueError("timeout must be positive")
             _set_account_timeout(accounts, idx, seconds)
         except (ValueError, IndexError) as e:
-            rprint(f"[red]Invalid --set-timeout arguments: {e}[/red]")
+            err_console.print(f"[red]Invalid --set-timeout arguments: {e}[/red]")
             return EXIT_USAGE
         save_config(accounts)
         return 0
@@ -1403,7 +1454,7 @@ async def async_main(
             return EXIT_FAILURE
         account, error = _select_account(accounts, account_index)
         if account is None:
-            rprint(f"[yellow]{error}[/yellow]")
+            err_console.print(f"[yellow]{error}[/yellow]")
             if account_index is None and len(active_accounts) > 1:
                 display_accounts_table(accounts)
             return EXIT_USAGE
@@ -1411,7 +1462,7 @@ async def async_main(
 
     search_modes = [(search, "any"), (series_query, "series"), (author_query, "author")]
     if sum(1 for q, _ in search_modes if q) > 1:
-        rprint("[red]Use only one of --search, --series, --author.[/red]")
+        err_console.print("[red]Use only one of --search, --series, --author.[/red]")
         return EXIT_USAGE
     search_query, search_field = next(((q, f) for q, f in search_modes if q), (None, "any"))
 
