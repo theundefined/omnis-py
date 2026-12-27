@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -9,6 +10,7 @@ import click
 import yaml
 from datetime import datetime, date
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.prompt import Prompt, IntPrompt, Confirm
 from rich.panel import Panel
@@ -40,6 +42,12 @@ DEMO_USERNAME = "demo"
 DEMO_PASSWORD = "demo1234"
 
 console = Console()
+# Diagnostics that must not end up in piped --format json/csv output.
+err_console = Console(stderr=True)
+
+# Exit codes: something failed for at least one account / the command was used incorrectly.
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
 
 # Seconds to wait before each re-check of myaccount/requests after --place-hold.
 HOLD_CONFIRM_DELAYS = (1.0, 2.0, 3.0, 5.0)
@@ -97,14 +105,21 @@ def load_config() -> List[Dict[str, Any]]:
         with open(CONFIG_FILE, "r") as f:
             data = yaml.safe_load(f)
             return data.get("accounts", []) if data else []
+    except yaml.MarkedYAMLError as e:
+        # The message quotes parts of the broken line, which may contain a password.
+        line = f", line {e.problem_mark.line + 1}" if e.problem_mark else ""
+        raise click.ClickException(f"Invalid YAML in {CONFIG_FILE}{line}")
     except Exception as e:
-        console.print(f"[bold red]Error loading config:[/bold red] {e}")
-        return []
+        # Going on without accounts would end in the wizard overwriting the file.
+        raise click.ClickException(f"Could not load {CONFIG_FILE}: {type(e).__name__}")
 
 
 def save_config(accounts: List[Dict[str, Any]]):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
+    # The file contains passwords, so only the owner may read it.
+    fd = os.open(CONFIG_FILE, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        os.chmod(CONFIG_FILE, 0o600)  # the file may have been created earlier with wider permissions
         yaml.safe_dump({"accounts": accounts}, f)
     console.print(f"[green]Configuration saved to {CONFIG_FILE}[/green]")
 
@@ -247,6 +262,74 @@ def display_accounts_table(accounts: List[Dict[str, Any]]) -> None:
     console.print(table)
 
 
+def _report_errors(results: List[Dict[str, Any]]) -> int:
+    """Print the errors of accounts that could not be fetched to stderr and return the exit code."""
+    failed = [res for res in results if res.get("error")]
+    for res in failed:
+        err_console.print(f"[red]{escape(str(res['account']['username']))}: {escape(res['error'])}[/red]")
+    return EXIT_FAILURE if failed else 0
+
+
+def _was_renewed(before: Loan, after: List[Loan]) -> bool:
+    """Whether the due date of the loan has moved forward.
+
+    The response to the renewal request does not tell: Primo may answer HTTP 200 to a refusal."""
+    now = next((loan for loan in after if loan.id == before.id), None)
+    old_due = parse_date(before.due_date)
+    new_due = parse_date(now.due_date) if now else None
+    return old_due is not None and new_due is not None and new_due > old_due
+
+
+async def renew_account_loans(account: Dict[str, Any], out: Console) -> bool:
+    """Renew all renewable loans of one account. Returns False if anything failed."""
+    username = escape(str(account["username"]))
+    client = OmnisClient(account["base_url"], timeout=account.get("timeout", 30.0))
+    try:
+        await client.login(
+            account["username"],
+            account["password"],
+            account.get("institution", "48OMNIS_BRP"),
+            account.get("view", "48OMNIS_BRP:BRACZ"),
+        )
+        renewable = [loan for loan in await client.get_loans() if loan.renewable]
+        if not renewable:
+            out.print(f"[dim]No renewable loans for {username}[/dim]")
+            return True
+
+        ok = True
+        requested = []
+        for loan in renewable:
+            try:
+                await client.renew_loan(loan.id)
+                requested.append(loan)
+            except Exception as e:
+                ok = False
+                out.print(f"[red]Could not renew '{escape(loan.title)}' for {username}: {escape(str(e))}[/red]")
+
+        try:
+            current = await client.get_loans() if requested else []
+        except Exception as e:
+            out.print(
+                f"[yellow]Renewal requested for {username}, but the new due dates could not be checked: "
+                f"{escape(str(e) or type(e).__name__)}[/yellow]"
+            )
+            return False
+        for loan in requested:
+            title = escape(loan.title)
+            if _was_renewed(loan, current):
+                due = next(c.due_date for c in current if c.id == loan.id)
+                out.print(f"[green]Renewed '{title}' for {username}, new due date:[/green] {format_due_date(due)}")
+            else:
+                ok = False
+                out.print(f"[yellow]Not renewed '{title}' for {username}: the due date has not changed[/yellow]")
+        return ok
+    except Exception as e:
+        out.print(f"[red]Renewal failed for {username}: {escape(str(e) or type(e).__name__)}[/red]")
+        return False
+    finally:
+        await client.close()
+
+
 async def fetch_account_data(account: Dict[str, Any], details: bool = False, history: bool = False) -> Dict[str, Any]:
     client = OmnisClient(account["base_url"], timeout=account.get("timeout", 30.0))
     try:
@@ -263,7 +346,10 @@ async def fetch_account_data(account: Dict[str, Any], details: bool = False, his
             for loan, detail_result in zip(loans, detailed_results):
                 if isinstance(detail_result, Exception):
                     # Handle cases where detail fetching fails for a specific book
-                    console.print(f"[dim red]Could not fetch details for '{loan.title}': {detail_result}[/dim]")
+                    err_console.print(
+                        f"[dim red]Could not fetch details for '{escape(loan.title)}': "
+                        f"{escape(str(detail_result))}[/dim red]"
+                    )
                     loans_with_details.append({"loan": loan, "details": None})
                 else:
                     loans_with_details.append({"loan": loan, "details": detail_result})
@@ -278,7 +364,7 @@ async def fetch_account_data(account: Dict[str, Any], details: bool = False, his
             "error": None,
         }
     except Exception as e:
-        return {"account": _redact_account(account), "error": str(e)}
+        return {"account": _redact_account(account), "error": str(e) or type(e).__name__}
     finally:
         await client.close()
 
@@ -339,7 +425,8 @@ def display_results_table(
 
     # 2. Books by Location Table
     if not all_loans_by_location:
-        console.print(f"[italic]No {'historical' if history else 'active'} loans found.[/italic]")
+        if not any(res.get("error") for res in results):
+            console.print(f"[italic]No {'historical' if history else 'active'} loans found.[/italic]")
         return
 
     for location, items in sorted(all_loans_by_location.items()):
@@ -416,7 +503,7 @@ async def run_search(
     verbose: bool = False,
     field: str = "any",
     include_unmatched: bool = False,
-):
+) -> int:
     client = OmnisClient(account["base_url"], timeout=account.get("timeout", 30.0))
     try:
         await client.login(account["username"], account["password"], account["institution"], account["view"])
@@ -436,8 +523,10 @@ async def run_search(
             )
             for r in hidden:
                 console.print(f"[dim]  - {r.title}[/dim]")
+        return 0
     except Exception as e:
         console.print(f"[bold red]Search error:[/bold red] {e}")
+        return EXIT_FAILURE
     finally:
         await client.close()
 
@@ -538,12 +627,12 @@ async def fetch_account_fines(account: Dict[str, Any]) -> Dict[str, Any]:
         fines = await client.get_fines()
         return {"account": _redact_account(account), "fines": fines, "error": None}
     except Exception as e:
-        return {"account": _redact_account(account), "error": str(e)}
+        return {"account": _redact_account(account), "error": str(e) or type(e).__name__}
     finally:
         await client.close()
 
 
-async def run_fines(accounts: List[Dict[str, Any]], output_format: str = "table"):
+async def run_fines(accounts: List[Dict[str, Any]], output_format: str = "table") -> int:
     with console.status("[bold green]Fetching fines...[/bold green]", spinner="dots"):
         results = await asyncio.gather(*(fetch_account_fines(acc) for acc in accounts))
 
@@ -553,6 +642,7 @@ async def run_fines(accounts: List[Dict[str, Any]], output_format: str = "table"
         display_fines_csv(results)
     else:
         display_fines_table(results)
+    return _report_errors(results)
 
 
 def display_fines_table(results: List[Dict[str, Any]]):
@@ -560,7 +650,6 @@ def display_fines_table(results: List[Dict[str, Any]]):
     for res in results:
         account = res["account"]
         if res.get("error"):
-            console.print(f"[red]Could not fetch fines for {account['username']}: {res['error']}[/red]")
             continue
 
         fines: List[Fine] = res["fines"]
@@ -594,7 +683,7 @@ def display_fines_table(results: List[Dict[str, Any]]):
         console.print(table)
         console.print()
 
-    if not any_fines:
+    if not any_fines and not any(res.get("error") for res in results):
         console.print("[italic]No fines found for any configured account.[/italic]")
 
 
@@ -649,12 +738,12 @@ async def fetch_account_requests(account: Dict[str, Any]) -> Dict[str, Any]:
         requests = await client.get_requests()
         return {"account": _redact_account(account), "requests": requests, "error": None}
     except Exception as e:
-        return {"account": _redact_account(account), "error": str(e)}
+        return {"account": _redact_account(account), "error": str(e) or type(e).__name__}
     finally:
         await client.close()
 
 
-async def run_requests(accounts: List[Dict[str, Any]], output_format: str = "table"):
+async def run_requests(accounts: List[Dict[str, Any]], output_format: str = "table") -> int:
     with console.status("[bold green]Fetching holds/requests...[/bold green]", spinner="dots"):
         results = await asyncio.gather(*(fetch_account_requests(acc) for acc in accounts))
 
@@ -664,9 +753,10 @@ async def run_requests(accounts: List[Dict[str, Any]], output_format: str = "tab
         display_requests_csv(results)
     else:
         display_requests_table(results)
+    return _report_errors(results)
 
 
-async def run_cancel_hold(accounts: List[Dict[str, Any]], request_id: str):
+async def run_cancel_hold(accounts: List[Dict[str, Any]], request_id: str) -> int:
     # Search each account for the hold rather than requiring the user to name an
     # account: request IDs are already unique, and this avoids accidentally
     # cancelling on the wrong account if the caller mistypes --add order.
@@ -690,13 +780,15 @@ async def run_cancel_hold(accounts: List[Dict[str, Any]], request_id: str):
         try:
             await client.cancel_hold(request_id)
             console.print("[green]Hold cancelled.[/green]")
+            return 0
         except Exception as e:
             console.print(f"[red]Cancellation failed: {e}[/red]")
+            return EXIT_FAILURE
         finally:
             await client.close()
-        return
 
     console.print(f"[red]No active hold with request ID '{request_id}' found on any configured account.[/red]")
+    return EXIT_FAILURE
 
 
 def _select_account(
@@ -742,7 +834,7 @@ async def run_place_hold(
     branch_filter: Optional[str],
     pickup_filter: Optional[str],
     assume_yes: bool,
-):
+) -> int:
     label = f"{account.get('tenant_name', 'Unknown')} ({account['username']})"
     client = OmnisClient(account["base_url"], timeout=account.get("timeout", 30.0))
     try:
@@ -753,26 +845,26 @@ async def run_place_hold(
         if not items:
             suffix = f" at a branch matching '{branch_filter}'" if branch_filter else ""
             console.print(f"[red]No requestable copies of MMS {mmsid}{suffix}.[/red]")
-            return
+            return EXIT_FAILURE
 
         branch_names = list(dict.fromkeys(i.main_location or "?" for i in items))
         if len(branch_names) > 1:
             console.print("[yellow]This record can be requested at several branches — pick one with --branch:[/yellow]")
             for name in branch_names:
                 console.print(f"  • {name}")
-            return
+            return EXIT_FAILURE
 
         item = _pick_holdable_item(items)
         options = await client.get_hold_options(item)
         if not options.pickup_locations:
             console.print("[red]Primo offered no pickup location for this copy.[/red]")
-            return
+            return EXIT_FAILURE
         pickup = _pick_pickup(options.pickup_locations, pickup_filter)
         if not pickup:
             console.print("[yellow]Choose a pickup location with --pickup:[/yellow]")
             for p in options.pickup_locations:
                 console.print(f"  • {p.name}")
-            return
+            return EXIT_FAILURE
 
         # Holds may be reported under the network-zone id, while --search shows local ids.
         record_ids = {mmsid, item.mmsid, item.network_mmsid} - {None}
@@ -801,7 +893,7 @@ async def run_place_hold(
         )
         if not assume_yes and not Confirm.ask("Place this hold?"):
             console.print("[dim]Not placed.[/dim]")
-            return
+            return 0
 
         res = await client.place_hold(options, pickup)
         # Primo's success body is just {"status": "ok", ...} with no request ID, and the new
@@ -828,8 +920,10 @@ async def run_place_hold(
                 console.print(f"Queue: {queue}")
         except httpx.HTTPError:
             pass
+        return 0
     except Exception as e:
         console.print(f"[red]Could not place hold for {label}: {e}[/red]")
+        return EXIT_FAILURE
     finally:
         await client.close()
 
@@ -843,7 +937,6 @@ def display_requests_table(results: List[Dict[str, Any]]):
     for res in results:
         account = res["account"]
         if res.get("error"):
-            console.print(f"[red]Could not fetch requests for {account['username']}: {res['error']}[/red]")
             continue
 
         items: List[RequestItem] = res["requests"]
@@ -903,7 +996,7 @@ def display_requests_table(results: List[Dict[str, Any]]):
             console.print(table)
             console.print()
 
-    if not any_requests:
+    if not any_requests and not any(res.get("error") for res in results):
         console.print("[italic]No active holds/requests found for any configured account.[/italic]")
 
 
@@ -921,20 +1014,21 @@ def display_requests_csv(results: List[Dict[str, Any]]):
             writer.writerow([res["account"]["username"], item.category, json.dumps(item.raw, ensure_ascii=False)])
 
 
-async def run_branches(branch_filter: Optional[str] = None):
+async def run_branches(branch_filter: Optional[str] = None) -> int:
     async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
         try:
             with console.status("[bold green]Fetching branch directory...[/bold green]", spinner="dots"):
                 branches = await fetch_branches(client)
         except Exception as e:
             console.print(f"[bold red]Could not fetch branch directory:[/bold red] {e}")
-            return
+            return EXIT_FAILURE
 
     if branch_filter:
         needle = branch_filter.lower()
         branches = [b for b in branches if needle in b.name.lower()]
 
     display_branches(branches, branch_filter)
+    return 0
 
 
 def display_branches(branches: List[BranchInfo], branch_filter: Optional[str] = None):
@@ -1148,7 +1242,7 @@ def cli(
     exit_demo: bool,
 ):
     """OMNIS Library CLI Manager"""
-    asyncio.run(
+    exit_code = asyncio.run(
         async_main(
             add=add,
             output_format=output_format,
@@ -1177,6 +1271,8 @@ def cli(
             exit_demo=exit_demo,
         )
     )
+    if exit_code:
+        sys.exit(exit_code)
 
 
 async def async_main(
@@ -1206,34 +1302,33 @@ async def async_main(
     set_timeout: Optional[tuple],
     demo: bool,
     exit_demo: bool,
-):
+) -> int:
     if branches:
-        await run_branches(branch)
-        return
+        return await run_branches(branch)
 
     accounts = load_config()
 
     if list_accounts:
         display_accounts_table(accounts)
-        return
+        return 0
 
     if enable is not None:
         try:
             _set_account_enabled(accounts, enable, True)
         except IndexError:
             rprint(f"[red]No account at index {enable}. Use --list-accounts to see valid indices.[/red]")
-            return
+            return EXIT_USAGE
         save_config(accounts)
-        return
+        return 0
 
     if disable is not None:
         try:
             _set_account_enabled(accounts, disable, False)
         except IndexError:
             rprint(f"[red]No account at index {disable}. Use --list-accounts to see valid indices.[/red]")
-            return
+            return EXIT_USAGE
         save_config(accounts)
-        return
+        return 0
 
     if set_timeout is not None:
         try:
@@ -1244,9 +1339,9 @@ async def async_main(
             _set_account_timeout(accounts, idx, seconds)
         except (ValueError, IndexError) as e:
             rprint(f"[red]Invalid --set-timeout arguments: {e}[/red]")
-            return
+            return EXIT_USAGE
         save_config(accounts)
-        return
+        return 0
 
     if demo:
         accounts = _apply_demo_mode(accounts)
@@ -1256,86 +1351,83 @@ async def async_main(
             "[dim]Note: the first request may take ~50s if the free-tier mock server is cold "
             "(Render cold start).[/dim]"
         )
-        return
+        return 0
 
     if exit_demo:
         accounts = _exit_demo_mode(accounts)
         save_config(accounts)
         rprint("[bold green]Demo mode disabled.[/bold green] Restored previously enabled accounts.")
-        return
+        return 0
 
     active_accounts = _enabled_accounts(accounts)
 
     if fines:
         if not accounts:
-            rprint("[red]No accounts configured. Add one first with --add.[/red]")
-            return
+            err_console.print("[red]No accounts configured. Add one first with --add.[/red]")
+            return EXIT_FAILURE
         if not active_accounts:
-            rprint(
+            err_console.print(
                 "[yellow]No enabled accounts. Use --list-accounts to see accounts, --enable INDEX to "
                 "enable one, or --demo for the demo account.[/yellow]"
             )
-            return
-        await run_fines(active_accounts, output_format)
-        return
+            return EXIT_FAILURE
+        return await run_fines(active_accounts, output_format)
 
     if show_requests:
         if not accounts:
-            rprint("[red]No accounts configured. Add one first with --add.[/red]")
-            return
+            err_console.print("[red]No accounts configured. Add one first with --add.[/red]")
+            return EXIT_FAILURE
         if not active_accounts:
-            rprint(
+            err_console.print(
                 "[yellow]No enabled accounts. Use --list-accounts to see accounts, --enable INDEX to "
                 "enable one, or --demo for the demo account.[/yellow]"
             )
-            return
-        await run_requests(active_accounts, output_format)
-        return
+            return EXIT_FAILURE
+        return await run_requests(active_accounts, output_format)
 
     if cancel_hold:
         if not accounts:
-            rprint("[red]No accounts configured. Add one first with --add.[/red]")
-            return
+            err_console.print("[red]No accounts configured. Add one first with --add.[/red]")
+            return EXIT_FAILURE
         if not active_accounts:
-            rprint(
+            err_console.print(
                 "[yellow]No enabled accounts. Use --list-accounts to see accounts, --enable INDEX to "
                 "enable one, or --demo for the demo account.[/yellow]"
             )
-            return
-        await run_cancel_hold(active_accounts, cancel_hold)
-        return
+            return EXIT_FAILURE
+        return await run_cancel_hold(active_accounts, cancel_hold)
 
     if place_hold:
         if not accounts:
-            rprint("[red]No accounts configured. Add one first with --add.[/red]")
-            return
+            err_console.print("[red]No accounts configured. Add one first with --add.[/red]")
+            return EXIT_FAILURE
         account, error = _select_account(accounts, account_index)
         if account is None:
             rprint(f"[yellow]{error}[/yellow]")
             if account_index is None and len(active_accounts) > 1:
                 display_accounts_table(accounts)
-            return
-        await run_place_hold(account, place_hold, branch, pickup, assume_yes)
-        return
+            return EXIT_USAGE
+        return await run_place_hold(account, place_hold, branch, pickup, assume_yes)
 
     search_modes = [(search, "any"), (series_query, "series"), (author_query, "author")]
     if sum(1 for q, _ in search_modes if q) > 1:
         rprint("[red]Use only one of --search, --series, --author.[/red]")
-        return
+        return EXIT_USAGE
     search_query, search_field = next(((q, f) for q, f in search_modes if q), (None, "any"))
 
     if search_query:
         if not accounts:
-            rprint("[red]No accounts configured. Add one first with --add.[/red]")
-            return
+            err_console.print("[red]No accounts configured. Add one first with --add.[/red]")
+            return EXIT_FAILURE
         if not active_accounts:
-            rprint(
+            err_console.print(
                 "[yellow]No enabled accounts. Use --list-accounts to see accounts, --enable INDEX to "
                 "enable one, or --demo for the demo account.[/yellow]"
             )
-            return
-        await run_search(active_accounts[0], search_query, branch, address, verbose, search_field, include_unmatched)
-        return
+            return EXIT_FAILURE
+        return await run_search(
+            active_accounts[0], search_query, branch, address, verbose, search_field, include_unmatched
+        )
 
     if add or not accounts:
         if not accounts:
@@ -1353,64 +1445,28 @@ async def async_main(
         rprint("\n[bold green]Fetching data...[/bold green]")
 
     if not accounts:
-        rprint("[red]No accounts configured. Exiting.[/red]")
-        return
+        err_console.print("[red]No accounts configured. Exiting.[/red]")
+        return EXIT_FAILURE
 
     active_accounts = _enabled_accounts(accounts)
     if not active_accounts:
-        rprint(
+        err_console.print(
             "[yellow]No enabled accounts. Use --list-accounts to see accounts, --enable INDEX to "
             "enable one, or --demo for the demo account.[/yellow]"
         )
-        return
+        return EXIT_FAILURE
+
+    exit_code = 0
 
     # If requested, attempt to renew loans before fetching data so updated due dates are shown
     if renew and not history:
-        rprint("\n[bold green]Attempting to renew renewable loans for all accounts...[/bold green]")
+        # Keep stdout clean for json/csv
+        out = console if output_format == "table" else err_console
+        out.print("\n[bold green]Attempting to renew renewable loans for all accounts...[/bold green]")
         for account in active_accounts:
-            client = OmnisClient(account["base_url"], timeout=account.get("timeout", 30.0))
-            try:
-                await client.login(
-                    account["username"],
-                    account["password"],
-                    account.get("institution", "48OMNIS_BRP"),
-                    account.get("view", "48OMNIS_BRP:BRACZ"),
-                )
-            except Exception as e:
-                console.print(f"[red]Login failed for {account.get('username')}: {e}[/red]")
-                try:
-                    await client.close()
-                except Exception:
-                    pass
-                continue
-
-            try:
-                loans = await client.get_loans()
-            except Exception as e:
-                console.print(f"[red]Could not fetch loans for {account.get('username')}: {e}[/red]")
-                await client.close()
-                continue
-
-            renewed_any = False
-            for loan in loans:
-                if getattr(loan, "renewable", False):
-                    try:
-                        res = await client.renew_loan(loan.id)
-                        console.print(
-                            f"[green]Renewed '{loan.title}' ({loan.id}) for {account.get('username')}: {res}[/green]"
-                        )
-                    except Exception as e:
-                        console.print(
-                            f"[red]Could not renew '{loan.title}' ({loan.id}) for {account.get('username')}: {e}[/red]"
-                        )
-                    renewed_any = True
-
-            if not renewed_any:
-                console.print(f"[dim]No renewable loans for {account.get('username')}[/dim]")
-
-            await client.close()
-
-        rprint("\n[bold green]Renewal attempts finished. Fetching updated data...[/bold green]")
+            if not await renew_account_loans(account, out):
+                exit_code = EXIT_FAILURE
+        out.print("\n[bold green]Renewal attempts finished. Fetching updated data...[/bold green]")
 
     # Details are needed for json and csv formats
     fetch_details = output_format in ["json", "csv"]
@@ -1427,6 +1483,7 @@ async def async_main(
         display_results_json(results)
     elif output_format == "csv":
         display_results_csv(results)
+    return _report_errors(results) or exit_code
 
 
 def main():

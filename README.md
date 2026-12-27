@@ -48,7 +48,7 @@ Przy pierwszym uruchomieniu program poprowadzi Cię przez kreator dodawania kont
 
 - `omnis-cli` - wyświetla podsumowanie dla wszystkich kont i listę książek pogrupowaną według filii.
 - `omnis-cli --add` - dodaje nowe konto do konfiguracji.
-- `omnis-cli --renew` - próbuje przedłużyć wszystkie wypożyczenia oznaczone jako odnawialne dla skonfigurowanych kont przed pobraniem danych. Używaj ostrożnie; operacja wykona się bez dodatkowego potwierdzenia.
+- `omnis-cli --renew` - próbuje przedłużyć wszystkie wypożyczenia oznaczone jako odnawialne dla skonfigurowanych kont przed pobraniem danych. Używaj ostrożnie; operacja wykona się bez dodatkowego potwierdzenia. Za przedłużone uznawane są tylko te, których termin zwrotu faktycznie się przesunął.
 - `omnis-cli --search "tytuł lub fragment"` - wyszukuje książki w katalogu (na koncie pierwszej skonfigurowanej biblioteki), grupując wyniki wg tytułu i pokazując wszystkie wydania/wersje osobno wraz ze statusem dostępności w poszczególnych filiach (dostępna / wypożyczona do dnia).
 - `omnis-cli --search "..." --branch "nazwa filii"` - jak wyżej, ale ogranicza wyniki do filii, których nazwa zawiera podany fragment (bez rozróżniania wielkości liter).
 - `omnis-cli --series "nazwa serii"` / `omnis-cli --author "Nazwisko, Imię"` - wyszukiwanie po serii lub autorze (zamiast `--search`; tylko jedno z trzech naraz). Na liście zostają wyłącznie wydania danej serii/autora — Primo łączy w jedno dzieło różne książki o tym samym tytule (np. „Nowa kolekcja bajek”), więc wydania innych serii są odfiltrowywane.
@@ -60,6 +60,16 @@ Przy pierwszym uruchomieniu program poprowadzi Cię przez kreator dodawania kont
 - `omnis-cli --set-timeout N SEKUNDY` - ustawia niestandardowy timeout HTTP (w sekundach) dla konta o podanym indeksie.
 - `omnis-cli --demo` - przełącza się w tryb demo: wyłącza wszystkie skonfigurowane konta prawdziwych bibliotek i włącza (lub dodaje, jeśli jeszcze nie istnieje) konto testowe wskazujące na [omnis-mock](https://github.com/theundefined/omnis-mock) — publiczny, samowystarczalny mock API Primo z fikcyjnymi wypożyczeniami. Wygodne do wypróbowania narzędzia bez podawania prawdziwych danych logowania. Pierwsze zapytanie może potrwać do ok. 50 sekund, jeśli darmowa instancja mocka na Render "obudziła się" po dłuższej bezczynności.
 - `omnis-cli --exit-demo` - wychodzi z trybu demo: wyłącza konto testowe i przywraca (włącza z powrotem) konta, które zostały automatycznie wyłączone przez `--demo`.
+
+Kody wyjścia: `0` - powodzenie, `1` - coś się nie udało przynajmniej dla jednego konta (np. złe hasło, brak połączenia, odrzucona prolongata), `2` - błędne użycie opcji. Przy `--format json`/`csv` komunikaty trafiają na stderr, więc na stdout są tylko dane.
+
+### Obsługa błędów w bibliotece
+
+Wszystkie poniższe wyjątki dziedziczą po `ValueError`; błędy sieci i HTTP to nadal wyjątki `httpx`.
+
+- `InvalidCredentialsError` - odrzucony login lub hasło.
+- `SessionExpiredError` - token nie wskazuje czytelnika, zaloguj się ponownie. Wygasła sesja może też dać HTTP 401 (`httpx.HTTPStatusError`).
+- `RequestRejectedError` - Primo odrzuciło żądanie w odpowiedzi HTTP 200 (kod w `reply_code`). Odmowa prolongaty jednej pozycji może wyglądać jak zwykła odpowiedź: po `renew_loan()` sprawdź `due_date` w nowym `get_loans()`.
 
 Przykład wyszukiwania krok po kroku (cały cykl książek, z priorytetem konkretnych filii): [docs/examples/plomien-i-krzyz.md](docs/examples/plomien-i-krzyz.md).
 
@@ -106,7 +116,7 @@ On first run, it will guide you through adding an account. Configuration is stor
 
 - `omnis-cli` - shows a summary for all accounts and a book list grouped by branch.
 - `omnis-cli --add` - adds a new account to the configuration.
-- `omnis-cli --renew` - attempts to renew all loans marked as renewable for configured accounts before fetching data. Use with caution; this action runs without an additional confirmation.
+- `omnis-cli --renew` - attempts to renew all loans marked as renewable for configured accounts before fetching data. Use with caution; this action runs without an additional confirmation. A loan counts as renewed only if its due date has actually moved.
 - `omnis-cli --search "title or keyword"` - searches the catalog (using the first configured account), grouping results by title and showing every edition/version separately along with per-branch availability (available / borrowed until date).
 - `omnis-cli --search "..." --branch "branch name"` - as above, but limited to branches whose name contains the given text (case-insensitive).
 - `omnis-cli --series "series name"` / `omnis-cli --author "Surname, Name"` - search by series or author instead of `--search` (only one of the three at a time). Only editions that really belong to that series/author are listed: Primo groups different books with the same title (e.g. "Nowa kolekcja bajek") into one work, so editions of other series are filtered out.
@@ -118,6 +128,16 @@ On first run, it will guide you through adding an account. Configuration is stor
 - `omnis-cli --set-timeout N SECONDS` - sets a custom HTTP timeout (in seconds) for the account at the given index.
 - `omnis-cli --demo` - switches to demo mode: disables all configured real-library accounts and enables (or creates, if it doesn't exist yet) a demo account pointing at [omnis-mock](https://github.com/theundefined/omnis-mock) — a public, self-contained mock of the Primo API with fake loans. Handy for trying out the tool without real login credentials. The first request may take up to ~50 seconds if the free-tier mock instance on Render needs to wake up from being idle.
 - `omnis-cli --exit-demo` - exits demo mode: disables the demo account and restores (re-enables) the accounts that `--demo` had automatically disabled.
+
+Exit codes: `0` - success, `1` - something failed for at least one account (e.g. wrong password, no connection, refused renewal), `2` - options used incorrectly. With `--format json`/`csv` messages go to stderr, so stdout contains only data.
+
+### Error handling in the library
+
+All of these are subclasses of `ValueError`; network and HTTP errors are still `httpx` exceptions.
+
+- `InvalidCredentialsError` - the login or password was rejected.
+- `SessionExpiredError` - the token does not identify a patron, log in again. An expired session may also result in HTTP 401 (`httpx.HTTPStatusError`).
+- `RequestRejectedError` - Primo refused the request in an HTTP 200 response (code in `reply_code`). A refusal to renew a single loan may look like a normal response: after `renew_loan()` check `due_date` in a fresh `get_loans()`.
 
 ---
 

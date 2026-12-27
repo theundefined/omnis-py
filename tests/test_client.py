@@ -1,3 +1,4 @@
+import base64
 import json
 
 import httpx
@@ -6,9 +7,12 @@ import respx
 from omnis.client import (
     HoldableItem,
     HoldRequestOptions,
+    InvalidCredentialsError,
     OmnisClient,
     PickupLocation,
+    RequestRejectedError,
     SearchResult,
+    SessionExpiredError,
     doc_matches_field,
     split_unmatched,
 )
@@ -1001,3 +1005,103 @@ async def test_place_hold_raises_on_primo_failure_envelope():
         )
         with pytest.raises(ValueError, match="Request failed"):
             await client.place_hold(options, pickup)
+
+
+BASE = "https://omnis-br.primo.exlibrisgroup.com"
+# Body of the HTTP 200 answer to a myaccount/* request whose token does not identify a patron.
+INVALID_PATRON = {
+    "beaconO22": "0",
+    "status": "failed",
+    "reply-code": "0002",
+    "reply-text": "The patron ID is invalid",
+    "data": None,
+}
+
+
+def _jwt(payload):
+    encoded = base64.urlsafe_b64encode(json.dumps(payload, ensure_ascii=False).encode()).decode().rstrip("=")
+    return f"header.{encoded}.signature"
+
+
+@pytest.mark.asyncio
+async def test_login_rejected_credentials_have_own_exception():
+    client = OmnisClient()
+    with respx.mock:
+        respx.get(f"{BASE}/discovery/search").respond(200)
+        respx.post(f"{BASE}/primaws/suprimaLogin").respond(401)
+        with pytest.raises(InvalidCredentialsError) as exc_info:
+            await client.login("user", "wrong")
+    # Existing consumers catch ValueError and compare the text.
+    assert isinstance(exc_info.value, ValueError)
+    assert str(exc_info.value) == "Invalid credentials (401)"
+
+
+@pytest.mark.asyncio
+async def test_login_without_token_is_not_an_expired_session():
+    """SessionExpiredError means "log in again", so login() raising it could cause a loop."""
+    client = OmnisClient()
+    with respx.mock:
+        respx.get(f"{BASE}/discovery/search").respond(200)
+        respx.post(f"{BASE}/primaws/suprimaLogin").respond(200, json={**INVALID_PATRON, "jwtData": None})
+        with pytest.raises(ValueError, match="No token received") as exc_info:
+            await client.login("user", "password")
+    assert not isinstance(exc_info.value, SessionExpiredError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resource, method",
+    [
+        ("counters", "get_user_info"),
+        ("loans", "get_loans"),
+        ("fines", "get_fines"),
+        ("requests", "get_requests"),
+        ("personal_settings", "get_personal_settings"),
+    ],
+)
+async def test_account_reads_report_expired_session(resource, method):
+    client = OmnisClient()
+    client.token = _jwt({"displayName": "Test"})
+    with respx.mock:
+        respx.get(f"{BASE}/primaws/rest/priv/myaccount/{resource}").respond(200, json=INVALID_PATRON)
+        with pytest.raises(SessionExpiredError, match="The patron ID is invalid") as exc_info:
+            await getattr(client, method)()
+    assert exc_info.value.reply_code == "0002"
+    assert isinstance(exc_info.value, ValueError)
+    # What these methods used to raise here; omnis-ha logs in again on it.
+    assert isinstance(exc_info.value, AttributeError)
+
+
+@pytest.mark.asyncio
+async def test_account_read_with_null_data_is_empty():
+    client = OmnisClient()
+    client.token = "fake.token.fake"
+    with respx.mock:
+        respx.get(f"{BASE}/primaws/rest/priv/myaccount/fines").respond(200, json={"status": "ok", "data": None})
+        assert await client.get_fines() == []
+
+
+@pytest.mark.asyncio
+async def test_renew_loan_rejected_with_http_200_raises():
+    client = OmnisClient()
+    client.token = "fake.token.fake"
+    with respx.mock:
+        route = respx.post(f"{BASE}/primaws/rest/priv/myaccount/renew_loans")
+        route.respond(200, json={"status": "failed", "reply-code": "0005", "reply-text": "Renewal refused"})
+        with pytest.raises(RequestRejectedError, match="Renewal refused") as exc_info:
+            await client.renew_loan("loan-1")
+        assert not isinstance(exc_info.value, SessionExpiredError)
+
+        route.respond(200, json={"success": True})
+        assert await client.renew_loan("loan-1") == {"success": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Zoś Łoś", "aZoś Łoś", "aaZoś Łoś"])
+async def test_get_user_info_decodes_url_safe_jwt(name):
+    client = OmnisClient()
+    client.token = _jwt({"displayName": name, "userName": "u?>~"})
+    with respx.mock:
+        respx.get(f"{BASE}/primaws/rest/priv/myaccount/counters").respond(200, json={"data": {}})
+        info = await client.get_user_info()
+    assert info.display_name == name
