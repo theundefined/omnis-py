@@ -235,16 +235,48 @@ class HoldRequestOptions(BaseModel):
     pickup_locations: List[PickupLocation]
 
 
-def _raise_for_primo_failure(data: Any) -> None:
+class OmnisError(ValueError):
+    """Base of the errors reported by the library system itself. A ValueError, as in versions
+    without dedicated exceptions. Network and HTTP errors are still raised as `httpx` ones."""
+
+
+class InvalidCredentialsError(OmnisError):
+    """The library rejected the login or password."""
+
+
+class RequestRejectedError(OmnisError):
+    """Primo answered HTTP 200, but with a failure envelope in the body."""
+
+    def __init__(self, message: str, reply_code: Optional[str] = None):
+        super().__init__(message)
+        self.reply_code = reply_code
+
+
+class SessionExpiredError(RequestRejectedError, AttributeError):
+    """The token does not identify a patron (any more); log in again.
+
+    An expired session may also be reported as HTTP 401 (`httpx.HTTPStatusError`).
+    Also an AttributeError, because that is what the null `data` of this response used to end
+    with, and callers (omnis-ha) catch it to log in again."""
+
+
+# "The patron ID is invalid"
+_REPLY_CODE_INVALID_PATRON = "0002"
+
+
+def _raise_for_primo_failure(data: Any, check_code: bool = True) -> None:
     """Primo reports some failures as HTTP 200 with an envelope like
     `{"status": "failed", "reply-code": "0002", "reply-text": "..."}` (successful
     envelopes carry `"status": "ok"`, `"reply-code": "0000"`). Responses without
-    those keys are left alone — not every endpoint wraps its body this way."""
+    those keys are left alone — not every endpoint wraps its body this way. With
+    `check_code=False` only the status counts (for endpoints whose successful `reply-code`
+    has not been verified)."""
     if not isinstance(data, dict):
         return
     reply_code = data.get("reply-code")
-    if data.get("status") == "failed" or (reply_code is not None and reply_code != "0000"):
-        raise ValueError(f"Primo rejected the request: {data.get('reply-text') or data}")
+    if data.get("status") == "failed" or (check_code and reply_code is not None and reply_code != "0000"):
+        error = SessionExpiredError if reply_code == _REPLY_CODE_INVALID_PATRON else RequestRejectedError
+        raise error(f"Primo rejected the request: {data.get('reply-text') or data}", reply_code)
 
 
 # Upper bound of simultaneous catalog requests made by one search (be gentle with the library server).
@@ -365,17 +397,32 @@ class OmnisClient:
 
         response = await self.client.post(login_url, params=params, data=data, headers=headers)
         if response.status_code == 401:
-            raise ValueError("Invalid credentials (401)")
+            raise InvalidCredentialsError("Invalid credentials (401)")
         response.raise_for_status()
 
         result = response.json()
-        token = result.get("jwtData", "").strip('"')
+        token = (result.get("jwtData") or "").strip('"')
         if not token:
             raise ValueError("No token received in login response")
 
         self.token = token
         # Basic user info from the same response if available, or we get it later
         return token
+
+    async def _get_myaccount(self, resource: str, params: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """GET `myaccount/<resource>` and return the `data` of the response."""
+        if not self.token:
+            raise ValueError("Not logged in")
+
+        response = await self.client.get(
+            f"{self.base_url}/primaws/rest/priv/myaccount/{resource}",
+            params={"lang": "pl", **(params or {})},
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        response.raise_for_status()
+        result = response.json()
+        _raise_for_primo_failure(result, check_code=False)
+        return result.get("data") or {}
 
     async def get_user_info(self) -> UserInfo:
         if not self.token:
@@ -388,16 +435,12 @@ class OmnisClient:
         _, payload_b64, _ = self.token.split(".")
         # Add padding if needed
         payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-        payload = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
         display_name = payload.get("displayName", "Unknown")
         user_name = payload.get("userName", "")
 
         # Get counters
-        counters_url = f"{self.base_url}/primaws/rest/priv/myaccount/counters"
-        headers = {"Authorization": f"Bearer {self.token}"}
-        response = await self.client.get(counters_url, params={"lang": "pl"}, headers=headers)
-        response.raise_for_status()
-        data = response.json().get("data", {})
+        data = await self._get_myaccount("counters")
         actions = data.get("listofactions", {}).get("action", [])
 
         counts = {a.get("type"): a.get("value") for a in actions}
@@ -416,27 +459,15 @@ class OmnisClient:
         )
 
     async def get_loans(self, loan_type: str = "active") -> List[Loan]:
-        if not self.token:
-            raise ValueError("Not logged in")
-
-        loans_url = f"{self.base_url}/primaws/rest/priv/myaccount/loans"
         bulk_size = 50
         offset = 1
         all_loans = []
 
         while True:
-            params = {
-                "bulk": str(bulk_size),
-                "lang": "pl",
-                "offset": str(offset),
-                "type": loan_type,
-            }
-            headers = {"Authorization": f"Bearer {self.token}"}
-
-            response = await self.client.get(loans_url, params=params, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            loans_data = data.get("data", {}).get("loans", {})
+            data = await self._get_myaccount(
+                "loans", {"bulk": str(bulk_size), "offset": str(offset), "type": loan_type}
+            )
+            loans_data = data.get("loans", {})
 
             current_batch = loans_data.get("loan", [])
             all_loans.extend([Loan.from_api(loan_data) for loan_data in current_batch])
@@ -506,39 +537,15 @@ class OmnisClient:
 
     async def get_personal_settings(self) -> Dict[str, Any]:
         """Fetch full personal details (address, email, etc.)."""
-        if not self.token:
-            raise ValueError("Not logged in")
-
-        url = f"{self.base_url}/primaws/rest/priv/myaccount/personal_settings"
-        headers = {"Authorization": f"Bearer {self.token}"}
-
-        response = await self.client.get(url, params={"lang": "pl"}, headers=headers)
-        response.raise_for_status()
-        return response.json().get("data", {})
+        return await self._get_myaccount("personal_settings")
 
     async def get_fines(self) -> List[Fine]:
-        if not self.token:
-            raise ValueError("Not logged in")
-
-        url = f"{self.base_url}/primaws/rest/priv/myaccount/fines"
-        headers = {"Authorization": f"Bearer {self.token}"}
-
-        response = await self.client.get(url, params={"lang": "pl"}, headers=headers)
-        response.raise_for_status()
-        data = response.json().get("data", {})
+        data = await self._get_myaccount("fines")
         fines_data = data.get("fines", {}).get("fine", [])
         return [Fine.from_api(f) for f in fines_data]
 
     async def get_requests(self) -> List[RequestItem]:
-        if not self.token:
-            raise ValueError("Not logged in")
-
-        url = f"{self.base_url}/primaws/rest/priv/myaccount/requests"
-        headers = {"Authorization": f"Bearer {self.token}"}
-
-        response = await self.client.get(url, params={"lang": "pl"}, headers=headers)
-        response.raise_for_status()
-        data = response.json().get("data", {})
+        data = await self._get_myaccount("requests")
 
         items: List[RequestItem] = []
         for plural, singular in (
@@ -560,6 +567,9 @@ class OmnisClient:
         return items
 
     async def renew_loan(self, loan_id: str) -> Dict[str, Any]:
+        """Ask for a renewal. Raises RequestRejectedError when Primo refuses the request as a whole.
+        A refusal of the single loan may still come back as a normal response: only a later
+        `due_date` in a fresh `get_loans()` proves that the loan was renewed."""
         if not self.token:
             raise ValueError("Not logged in")
 
@@ -570,7 +580,10 @@ class OmnisClient:
 
         response = await self.client.post(renew_url, params=params, headers=headers, json=data)
         response.raise_for_status()
-        return response.json()
+        result = response.json()
+        # The reply-code of a successful renewal has not been verified.
+        _raise_for_primo_failure(result, check_code=False)
+        return result
 
     async def cancel_hold(self, request_id: str) -> Dict[str, Any]:
         """Cancel a hold. Endpoint/payload shape captured live from the browser's own
